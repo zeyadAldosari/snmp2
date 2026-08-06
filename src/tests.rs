@@ -110,6 +110,8 @@ fn build_reply_pdu() {
         &mut buf,
         #[cfg(feature = "v3")]
         None,
+        false, // a Response is never reportable
+        None,
     )
     .unwrap();
     let pdu = Pdu::from_bytes(&buf).unwrap();
@@ -304,6 +306,8 @@ fn test_pdu_to_bytes_response() {
         &mut buf,
         #[cfg(feature = "v3")]
         None,
+        false, // a Response is never reportable
+        None,
     )
     .unwrap();
 
@@ -370,4 +374,85 @@ fn test_v3_pdu_to_bytes() {
 
     assert_eq!(pdu2.req_id, 12345);
     assert_eq!(pdu2.version().unwrap(), Version::V3);
+}
+
+#[test]
+fn is_reportable_follows_rfc3412() {
+    for mt in [
+        MessageType::GetRequest,
+        MessageType::GetNextRequest,
+        MessageType::GetBulkRequest,
+        MessageType::SetRequest,
+        MessageType::InformRequest,
+    ] {
+        assert!(pdu::is_reportable(mt), "{mt:?} must be reportable");
+    }
+    for mt in [
+        MessageType::Response,
+        MessageType::Report,
+        MessageType::Trap,
+        MessageType::TrapV1,
+    ] {
+        assert!(!pdu::is_reportable(mt), "{mt:?} must not be reportable");
+    }
+}
+
+#[cfg(feature = "v3")]
+#[test]
+fn v3_reportable_flag_reaches_the_wire() {
+    use crate::v3;
+
+    // Same message twice, differing only in `reportable`. The flag lives in the
+    // msgFlags OCTET STRING of the v3 header, so the encodings must differ, and
+    // exactly one bit must separate them.
+    let oid = Oid::from(&[1, 3, 6, 1, 2, 1, 1, 1, 0]).unwrap();
+    let values = [(&oid, Value::Null)];
+
+    let build = |reportable: bool| {
+        let security = v3::Security::new(b"agent-user", b"")
+            .with_auth(v3::Auth::NoAuthNoPriv)
+            .with_engine_id(&[0x80, 0x00, 0x3a, 0x8c, 0x04])
+            .unwrap();
+        let mut buf = pdu::Buf::default();
+        v3::build(
+            snmp::MSG_TRAP,
+            7,
+            &values,
+            0,
+            0,
+            &mut buf,
+            Some(&security),
+            reportable,
+            None,
+        )
+        .unwrap();
+        buf.to_vec()
+    };
+
+    let reportable = build(true);
+    let quiet = build(false);
+
+    assert_ne!(
+        reportable, quiet,
+        "the reportable flag must change the encoding"
+    );
+    assert_eq!(
+        reportable.len(),
+        quiet.len(),
+        "toggling a flag bit must not change the message length"
+    );
+
+    let diffs: Vec<usize> = reportable
+        .iter()
+        .zip(&quiet)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(diffs.len(), 1, "exactly one byte should differ: {diffs:?}");
+
+    // V3_MSG_FLAGS_REPORTABLE is 0x04: set in one, clear in the other.
+    let i = diffs[0];
+    assert_eq!(reportable[i] & 0x04, 0x04, "reportable bit should be set");
+    assert_eq!(quiet[i] & 0x04, 0x00, "reportable bit should be clear");
 }

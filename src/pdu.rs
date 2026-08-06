@@ -11,7 +11,9 @@ use std::{
     ops, ptr,
 };
 
-pub(crate) struct Buf {
+/// Growable encode buffer. Public so callers outside the crate can encode
+/// messages with [`build`] and [`crate::v3::build`].
+pub struct Buf {
     len: usize,
     #[cfg(not(feature = "heap_buffers"))]
     buf: [u8; BUFFER_SIZE],
@@ -305,10 +307,33 @@ impl Buf {
     }
 }
 
-/// For reply: non_repeaters = error_status, max_repetitions = error_index
+/// Whether a message of this type carries the v3 `reportable` flag
+/// (RFC 3412 §6.4): requests and Informs do, Responses, Reports and Traps
+/// do not.
+#[must_use]
+pub fn is_reportable(message_type: MessageType) -> bool {
+    matches!(
+        message_type,
+        MessageType::GetRequest
+            | MessageType::GetNextRequest
+            | MessageType::GetBulkRequest
+            | MessageType::SetRequest
+            | MessageType::InformRequest
+    )
+}
+
+/// Encode a message into `buf`.
+///
+/// For reply: non_repeaters = error_status, max_repetitions = error_index.
+///
+/// `msg_id` is the v3 msgID; see [`crate::v3::build`]. Ignored for v1/v2c.
+/// `reportable` sets the v3 `reportable` message flag and is ignored for v1/v2c.
+/// Per RFC 3412 §6.4 it must be set on requests and Informs, and clear on
+/// Responses, Reports and Traps. Callers acting as an agent or a notification
+/// originator want `false`; see [`crate::v3::build`].
 #[allow(clippy::too_many_arguments, clippy::unnecessary_wraps)]
 #[inline]
-pub(crate) fn build(
+pub fn build(
     version: Version,
     community: &[u8],
     ident: u8,
@@ -318,7 +343,10 @@ pub(crate) fn build(
     max_repetitions: u32,
     buf: &mut Buf,
     #[cfg(feature = "v3")] security: Option<&v3::Security>,
+    reportable: bool,
+    msg_id: Option<i32>,
 ) -> Result<()> {
+    let _ = (reportable, msg_id);
     #[cfg(feature = "v3")]
     if version == Version::V3 {
         return v3::build(
@@ -329,6 +357,8 @@ pub(crate) fn build(
             max_repetitions,
             buf,
             security,
+            reportable,
+            msg_id,
         );
     }
     buf.reset();
@@ -405,6 +435,10 @@ pub(crate) fn build_get(
         buf,
         #[cfg(feature = "v3")]
         security,
+        // Manager-originated request: reportable per RFC 3412 §6.4, and no
+        // request msgID to echo.
+        true,
+        None,
     )
 }
 
@@ -430,6 +464,10 @@ pub(crate) fn build_get_many(
         buf,
         #[cfg(feature = "v3")]
         security,
+        // Manager-originated request: reportable per RFC 3412 §6.4, and no
+        // request msgID to echo.
+        true,
+        None,
     )
 }
 
@@ -452,6 +490,10 @@ pub(crate) fn build_getnext(
         buf,
         #[cfg(feature = "v3")]
         security,
+        // Manager-originated request: reportable per RFC 3412 §6.4, and no
+        // request msgID to echo.
+        true,
+        None,
     )
 }
 
@@ -480,6 +522,10 @@ pub(crate) fn build_getbulk(
         buf,
         #[cfg(feature = "v3")]
         security,
+        // Manager-originated request: reportable per RFC 3412 §6.4, and no
+        // request msgID to echo.
+        true,
+        None,
     )
 }
 
@@ -502,6 +548,10 @@ pub(crate) fn build_set(
         buf,
         #[cfg(feature = "v3")]
         security,
+        // Manager-originated request: reportable per RFC 3412 §6.4, and no
+        // request msgID to echo.
+        true,
+        None,
     )
 }
 
@@ -697,6 +747,8 @@ impl<'a> Pdu<'a> {
                 self.error_index,
                 &mut buf,
                 security,
+                is_reportable(self.message_type),
+                Some(self.v3_msg_id),
             )?;
             Ok(buf.to_vec())
         } else {
@@ -770,6 +822,8 @@ impl<'a> Pdu<'a> {
             self.error_index,
             &mut buf,
             #[cfg(feature = "v3")]
+            None,
+            is_reportable(self.message_type),
             None,
         )?;
 

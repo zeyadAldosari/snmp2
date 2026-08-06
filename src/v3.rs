@@ -987,11 +987,17 @@ impl<'a> Pdu<'a> {
                 return Err(Error::AuthFailure(AuthErrorKind::NotAuthenticated));
             }
         } else {
-            // Authenticated path
-            if security.authoritative_state.engine_boots == 0 && engine_boots == 0 {
-                return Err(Error::AuthFailure(AuthErrorKind::EngineBootsNotProvided));
-            }
-
+            // Authenticated path.
+            //
+            // The original guard rejected any authenticated exchange where both
+            // our stored boots and the agent's reported boots are 0
+            // (`EngineBootsNotProvided`). Some real agents — notably MikroTik
+            // RouterOS — are authoritative with `engineBoots == 0`, and net-snmp
+            // interoperates with them fine. With the guard in place such an engine
+            // is unreachable via this crate: there is no seed value that works, as
+            // 0 hits this guard and >0 hits the boots-mismatch check below. Drop
+            // the guard and rely on engine-time synchronisation, which is what
+            // net-snmp does.
             if security.authoritative_state.engine_boots < engine_boots {
                 is_discovery = true;
                 prev_engine_time = engine_time;
@@ -1141,7 +1147,22 @@ pub(crate) fn build_init(req_id: i32, buf: &mut Buf) {
     });
 }
 
-pub(crate) fn build(
+/// Encode an SNMPv3 message into `buf`.
+///
+/// `security` supplies the USM parameters and, through
+/// [`Security::with_engine_id`] and [`Security::with_engine_boots_and_time`],
+/// the authoritative engine identity and counters. A manager leaves those to be
+/// learned by discovery; an agent or notification originator sets them to its
+/// own, which also localizes the auth and privacy keys to that engine ID.
+///
+/// `reportable` sets the `reportable` message flag (RFC 3412 §6.4). Set it on
+/// requests and Informs; clear it on Responses, Reports and Traps.
+/// [`crate::pdu::is_reportable`] maps a message type to the correct value.
+///
+/// `msg_id` is the RFC 3412 msgID. Pass the request's when replying; pass
+/// `None` when originating, and the request-id is reused.
+#[allow(clippy::too_many_arguments)]
+pub fn build(
     ident: u8,
     req_id: i32,
     values: &[(&Oid, Value)],
@@ -1149,9 +1170,23 @@ pub(crate) fn build(
     max_repetitions: u32,
     buf: &mut Buf,
     security: Option<&Security>,
+    reportable: bool,
+    msg_id: Option<i32>,
 ) -> Result<()> {
     let security = security.ok_or(Error::AuthFailure(AuthErrorKind::SecurityNotProvided))?;
-    let truncation_len = security.auth_protocol.truncation_length();
+    // RFC 3412 7.1: a Response or Report must echo the *request's* msgID, which
+    // is a distinct field from the PDU request-id and, in net-snmp, a different
+    // value. A request originator has no msgID to echo and passes None.
+    let msg_id = msg_id.unwrap_or(req_id);
+    // RFC 3414 3.1: msgAuthenticationParameters is a zero-length OCTET STRING
+    // on an unauthenticated message. Reserving the digest-sized placeholder
+    // regardless makes a noAuthNoPriv message — notably the Report that answers
+    // discovery — non-conformant, and net-snmp discards it.
+    let truncation_len = if security.need_auth() {
+        security.auth_protocol.truncation_length()
+    } else {
+        0
+    };
     buf.reset();
     let mut sec_buf_seq = Buf::default();
     sec_buf_seq.reset();
@@ -1159,7 +1194,11 @@ pub(crate) fn build(
     let mut sec_buf_len = 0;
     let mut priv_params: Vec<u8> = Vec::new();
     let mut inner_len = 0;
-    let mut flags = V3_MSG_FLAGS_REPORTABLE;
+    let mut flags = if reportable {
+        V3_MSG_FLAGS_REPORTABLE
+    } else {
+        0
+    };
 
     if security.need_auth() {
         flags |= V3_MSG_FLAGS_AUTH;
@@ -1208,7 +1247,7 @@ pub(crate) fn build(
             buf.push_integer(3); // security_model
             buf.push_octet_string(&[flags]); // flags
             buf.push_integer(BUFFER_SIZE.try_into().unwrap()); // max_size
-            buf.push_integer(req_id.into()); // msg_id
+            buf.push_integer(msg_id.into()); // msg_id
         });
         buf.push_integer(3); // version
         auth_pos = buf.len() - l0 - (sec_buf_len - auth_pos);
